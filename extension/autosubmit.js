@@ -1,11 +1,13 @@
 // Runs on claude.ai and chatgpt.com. These pages populate their composer from
 // the ?q= URL param (the site's own code, which registers the text properly).
-// They reject programmatic "typing," so we don't type — we just do the one
-// thing the user would do by hand: once the composer actually has the text,
-// press Enter. Dispatching the key event on the editor node doesn't require the
-// tab to be focused, so this works even while the tab is in the background.
+// They reject programmatic "typing," so we don't type — we fire a real
+// pointer/mouse click on the Send button once the composer has the text.
 //
-// Keyed per site (submitClaude / submitChatgpt) so a normal visit never submits.
+// That click only takes effect while the tab is FOCUSED (Firefox throttles
+// background tabs), so we wait until the tab is the active one before clicking,
+// then tell the background script we're done so it can move focus to the next
+// tab. Keyed per site (submitClaude / submitChatgpt) so a normal visit never
+// submits.
 
 const POLL_INTERVAL_MS = 250;
 const TIMEOUT_MS = 20000;
@@ -74,6 +76,10 @@ function realClick(btn) {
   btn.dispatchEvent(new MouseEvent("click", base));
 }
 
+function isFocused() {
+  return document.visibilityState === "visible" && document.hasFocus();
+}
+
 async function run() {
   if (!site) return;
   const cfg = CONFIG[site];
@@ -84,17 +90,36 @@ async function run() {
   // Clear immediately so refreshes / later visits don't re-submit.
   await browser.storage.local.remove(cfg.flagKey);
 
-  // Wait until ?q= has populated the composer AND the Send button is enabled,
-  // then fire a real mouse click on it.
-  const deadline = Date.now() + TIMEOUT_MS;
-  const tick = () => {
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    browser.runtime.sendMessage({ type: "autosubmit-done" }).catch(() => {});
+  };
+
+  // Submit only when the composer is populated, Send is enabled, AND the tab is
+  // focused — the click is ignored in a background tab.
+  const trySubmit = () => {
+    if (done) return;
     const editor = findFirst(cfg.editorSelectors);
     const btn = findFirst(cfg.sendSelectors);
-    if (editor && editorText(editor).length > 0 && isEnabled(btn)) {
-      realClick(btn);
-      return;
-    }
+    if (!(editor && editorText(editor).length > 0 && isEnabled(btn))) return;
+    if (!isFocused()) return;
+    realClick(btn);
+    finish();
+  };
+
+  // Retry when the tab gains focus/visibility (background activates tabs in turn).
+  window.addEventListener("focus", trySubmit, true);
+  document.addEventListener("visibilitychange", trySubmit, true);
+
+  const deadline = Date.now() + TIMEOUT_MS;
+  const tick = () => {
+    if (done) return;
+    trySubmit();
+    if (done) return;
     if (Date.now() < deadline) setTimeout(tick, POLL_INTERVAL_MS);
+    else finish(); // give up, but let the background advance to the next tab
   };
   tick();
 }

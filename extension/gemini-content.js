@@ -69,6 +69,10 @@ function submit(input) {
   tick();
 }
 
+function isFocused() {
+  return document.visibilityState === "visible" && document.hasFocus();
+}
+
 async function run() {
   const stored = await browser.storage.local.get(STORAGE_KEY);
   const query = stored[STORAGE_KEY];
@@ -77,20 +81,41 @@ async function run() {
   // Clear immediately so refreshes / other Gemini tabs don't re-fire.
   await browser.storage.local.remove(STORAGE_KEY);
 
-  const deadline = Date.now() + TIMEOUT_MS;
+  let done = false;
+  const finish = () => {
+    done = true;
+    browser.runtime.sendMessage({ type: "autosubmit-done" }).catch(() => {});
+  };
 
-  const tick = () => {
+  // Fill + submit only while the tab is focused, so it works in the background
+  // cycle the same way as Claude/ChatGPT.
+  const trySubmit = () => {
+    if (done) return;
+    if (!isFocused()) return;
     const input = findFirst(INPUT_SELECTORS);
-    if (input) {
-      setText(input, query);
-      submit(input);
-      return;
-    }
+    if (!input) return;
+    done = true; // setText focuses the input, which re-enters this listener
+    setText(input, query);
+    submit(input);
+    finish();
+  };
+
+  window.addEventListener("focus", trySubmit, true);
+  document.addEventListener("visibilitychange", trySubmit, true);
+
+  // Starts on first focus: this tab may wait on the others.
+  let deadline = Infinity;
+  const tick = () => {
+    if (done) return;
+    trySubmit();
+    if (done) return;
+    if (deadline === Infinity && isFocused()) deadline = Date.now() + TIMEOUT_MS;
     if (Date.now() < deadline) {
       setTimeout(tick, POLL_INTERVAL_MS);
     } else {
       // DOM changed or not logged in — leave the query on the clipboard.
       navigator.clipboard.writeText(query).catch(() => {});
+      finish();
     }
   };
 
